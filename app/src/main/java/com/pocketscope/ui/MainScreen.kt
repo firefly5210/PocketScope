@@ -1,6 +1,10 @@
 package com.pocketscope.ui
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -60,9 +64,11 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.pocketscope.data.CsvExporter
+import com.pocketscope.data.DopplerRadarEngine
 import com.pocketscope.data.SampleRingBuffer
 import com.pocketscope.data.SampleSnapshot
 import com.pocketscope.data.SensorDataSource
@@ -70,6 +76,9 @@ import com.pocketscope.data.SignalSource
 import com.pocketscope.dsp.CursorMeasurement
 import com.pocketscope.dsp.CursorMode
 import com.pocketscope.dsp.CursorState
+import com.pocketscope.dsp.DopplerDetector
+import com.pocketscope.dsp.DopplerFrameResult
+import com.pocketscope.dsp.DopplerGesture
 import com.pocketscope.dsp.EdgeTrigger
 import com.pocketscope.dsp.FilterType
 import com.pocketscope.dsp.FirstOrderLowPassFilter
@@ -92,6 +101,8 @@ import com.pocketscope.protocol.WifiTcpManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -117,10 +128,11 @@ fun MainScreen() {
 
     val dataSource = remember { SensorDataSource(context) }
     val wifiManager = remember { WifiTcpManager(context) }
+    val radarEngine = remember { DopplerRadarEngine() }
     val ringBuffer = remember { SampleRingBuffer(SCOPE_BUFFER_CAPACITY) }
 
     // User controls
-    var selectedTab by remember { mutableIntStateOf(0) } // 0 = Scope, 1 = FFT, 2 = STM32 Wi-Fi
+    var selectedTab by remember { mutableIntStateOf(0) } // 0 = Scope, 1 = FFT, 2 = STM32 Wi-Fi, 3 = Doppler Radar
     var isRunning by remember { mutableStateOf(true) }
     var selectedSource by remember {
         val defaultSrc = if (dataSource.isSensorAvailable(SignalSource.ACCEL_Z)) {
@@ -167,6 +179,22 @@ fun MainScreen() {
     var singleArmedSequence by remember { mutableStateOf(0L) }
     var needsAutoTriggerLevel by remember { mutableStateOf(true) }
     var cursorState by remember { mutableStateOf(CursorState()) }
+
+    // Acoustic Doppler Gesture Radar state
+    var hasMicPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var isRadarRunning by remember { mutableStateOf(false) }
+    var radarCarrierHz by remember { mutableDoubleStateOf(DopplerDetector.DEFAULT_CARRIER_HZ) }
+    var radarSensitivity by remember { mutableFloatStateOf(1.0f) }
+    var latestRadarFrame by remember { mutableStateOf<DopplerFrameResult?>(null) }
+    var radarWaterfall by remember { mutableStateOf<List<FloatArray>>(emptyList()) }
+    var recentRadarGestures by remember { mutableStateOf<List<String>>(emptyList()) }
+    var stm32GestureControl by remember { mutableStateOf(false) }
+    var radarLedBit by remember { mutableIntStateOf(0) }
 
     // FFT configuration
     var fftSize by remember { mutableIntStateOf(256) }
@@ -222,7 +250,16 @@ fun MainScreen() {
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             dataSource.stop()
+            radarEngine.stop()
             wifiManager.release()
+        }
+    }
+
+    // Stop ultrasonic radar automatically when leaving the Radar tab or backgrounding
+    LaunchedEffect(selectedTab, isLifecycleStarted) {
+        if ((selectedTab != 3 || !isLifecycleStarted) && isRadarRunning) {
+            radarEngine.stop()
+            isRadarRunning = false
         }
     }
 
@@ -239,6 +276,80 @@ fun MainScreen() {
                 coroutineScope.launch(Dispatchers.Main) {
                     snackbarHostState.showSnackbar("指令发送失败，请检查 Wi-Fi 连接")
                 }
+            }
+        }
+    }
+
+    fun startRadar() {
+        val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+        val ok = radarEngine.start(
+            carrierHz = radarCarrierHz,
+            sensitivity = radarSensitivity,
+            onFrame = { frame ->
+                coroutineScope.launch(Dispatchers.Main) {
+                    latestRadarFrame = frame
+                    radarWaterfall = (listOf(frame.bandNormalized) + radarWaterfall).take(64)
+                    if (frame.detectedGesture != DopplerGesture.IDLE) {
+                        val stamp = timeFmt.format(Date())
+                        val logLine = String.format(
+                            Locale.US,
+                            "[%s] %s %s (%+.0fHz)",
+                            stamp,
+                            frame.detectedGesture.symbol,
+                            frame.detectedGesture.label,
+                            frame.shiftHz
+                        )
+                        recentRadarGestures = (listOf(logLine) + recentRadarGestures).take(5)
+
+                        // Optional touchless STM32 LED control via Wi-Fi
+                        if (stm32GestureControl && wifiState == WifiConnectionState.CONNECTED) {
+                            when (frame.detectedGesture) {
+                                DopplerGesture.WAVE -> {
+                                    radarLedBit = (radarLedBit + 1) % 8
+                                    val mask = 1 shl radarLedBit
+                                    stm32LedAuto = false
+                                    stm32LedMask = mask
+                                    sendStm32Param(FrameCodec.PARAM_LED_MASK, mask)
+                                }
+                                DopplerGesture.PUSH -> {
+                                    stm32LedAuto = false
+                                    stm32LedMask = 0xFF
+                                    sendStm32Param(FrameCodec.PARAM_LED_MASK, 0xFF)
+                                }
+                                DopplerGesture.PULL -> {
+                                    stm32LedAuto = false
+                                    stm32LedMask = 0x00
+                                    sendStm32Param(FrameCodec.PARAM_LED_MASK, 0x00)
+                                }
+                                DopplerGesture.DOUBLE_TAP -> {
+                                    stm32LedAuto = true
+                                    sendStm32Param(FrameCodec.PARAM_LED_MASK, -1)
+                                }
+                                DopplerGesture.IDLE -> Unit
+                            }
+                        }
+                    }
+                }
+            },
+            onError = { errMsg ->
+                coroutineScope.launch(Dispatchers.Main) {
+                    isRadarRunning = false
+                    snackbarHostState.showSnackbar(errMsg)
+                }
+            }
+        )
+        isRadarRunning = ok
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasMicPermission = granted
+        if (granted) {
+            startRadar()
+        } else {
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar("需要麦克风权限才能接收超声波多普勒回波")
             }
         }
     }
@@ -559,7 +670,7 @@ fun MainScreen() {
                     onClick = { selectedTab = 0 },
                     text = {
                         Text(
-                            "时域示波",
+                            "示波",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1
@@ -571,7 +682,7 @@ fun MainScreen() {
                     onClick = { selectedTab = 1 },
                     text = {
                         Text(
-                            "频域 FFT",
+                            "FFT",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1
@@ -583,10 +694,23 @@ fun MainScreen() {
                     onClick = { selectedTab = 2 },
                     text = {
                         Text(
-                            if (wifiState == WifiConnectionState.CONNECTED) "STM32 ●" else "STM32 无线",
+                            if (wifiState == WifiConnectionState.CONNECTED) "STM32 ●" else "STM32",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = if (wifiState == WifiConnectionState.CONNECTED) AccentGreen else Color.Unspecified,
+                            maxLines = 1
+                        )
+                    }
+                )
+                Tab(
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3 },
+                    text = {
+                        Text(
+                            if (isRadarRunning) "雷达 ●" else "声学雷达",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isRadarRunning) AccentCyan else Color.Unspecified,
                             maxLines = 1
                         )
                     }
@@ -596,7 +720,38 @@ fun MainScreen() {
             Spacer(Modifier.height(10.dp))
 
             // 4. Primary Content per Tab
-            if (selectedTab == 2) {
+            if (selectedTab == 3) {
+                DopplerRadarPanel(
+                    isRadarRunning = isRadarRunning,
+                    hasMicPermission = hasMicPermission,
+                    carrierHz = radarCarrierHz,
+                    sensitivity = radarSensitivity,
+                    latestFrame = latestRadarFrame,
+                    waterfallRows = radarWaterfall,
+                    recentGestures = recentRadarGestures,
+                    stm32Connected = wifiState == WifiConnectionState.CONNECTED,
+                    stm32GestureControl = stm32GestureControl,
+                    onToggleRadar = {
+                        if (isRadarRunning) {
+                            radarEngine.stop()
+                            isRadarRunning = false
+                        } else if (hasMicPermission) {
+                            startRadar()
+                        } else {
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    },
+                    onCarrierChange = { newHz ->
+                        radarCarrierHz = newHz
+                        radarEngine.setCarrierHz(newHz)
+                    },
+                    onSensitivityChange = { newSens ->
+                        radarSensitivity = newSens
+                        radarEngine.setSensitivity(newSens)
+                    },
+                    onStm32GestureControlChange = { stm32GestureControl = it }
+                )
+            } else if (selectedTab == 2) {
                 Stm32ControlPanel(
                     host = wifiHost,
                     onHostChange = { wifiHost = it },
