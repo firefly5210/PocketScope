@@ -19,6 +19,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
@@ -36,6 +37,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pocketscope.dsp.DopplerDetector
 import com.pocketscope.dsp.DopplerFrameResult
 import com.pocketscope.dsp.DopplerGesture
 import com.pocketscope.dsp.MotionDirection
@@ -64,6 +66,7 @@ fun DopplerRadarPanel(
     stm32Connected: Boolean,
     stm32GestureControl: Boolean,
     onToggleRadar: () -> Unit,
+    onRecalibrateBaseline: () -> Unit,
     onCarrierChange: (Double) -> Unit,
     onSensitivityChange: (Float) -> Unit,
     onStm32GestureControlChange: (Boolean) -> Unit
@@ -72,6 +75,7 @@ fun DopplerRadarPanel(
     val shiftHz = latestFrame?.shiftHz ?: 0.0
     val velocityMps = latestFrame?.velocityMps ?: 0.0
     val direction = latestFrame?.direction ?: MotionDirection.NONE
+    val isCalibrating = isRadarRunning && (latestFrame?.isCalibrating == true)
 
     val gestureAccent = when (activeGesture) {
         DopplerGesture.PUSH -> RadarGreen
@@ -149,8 +153,16 @@ fun DopplerRadarPanel(
 
         // Top-right live status
         Text(
-            text = if (isRadarRunning) "TX/RX ON" else "STANDBY",
-            color = if (isRadarRunning) RadarGreen else RadarMuted,
+            text = when {
+                !isRadarRunning -> "STANDBY"
+                isCalibrating -> "CALIBRATING..."
+                else -> "TX/RX ON"
+            },
+            color = when {
+                !isRadarRunning -> RadarMuted
+                isCalibrating -> RadarAmber
+                else -> RadarGreen
+            },
             fontSize = 10.sp,
             fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace,
@@ -292,32 +304,59 @@ fun DopplerRadarPanel(
         )
         Spacer(Modifier.height(8.dp))
 
-        Button(
-            onClick = onToggleRadar,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(42.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = if (isRadarRunning) RadarRed else RadarGreen,
-                contentColor = Color(0xFF06101B)
-            ),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
-        ) {
-            Text(
-                text = if (isRadarRunning) "停止声学雷达" else "启动声学雷达 (零硬件体验)",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold
-            )
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        Text("超声波载波频率 f0（建议调高手机媒体音量至 70%+）", color = RadarMuted, fontSize = 11.sp)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            listOf(18_000.0 to "18.0 kHz", 18_500.0 to "18.5 kHz", 19_000.0 to "19.0 kHz").forEach { (freq, label) ->
+            Button(
+                onClick = onToggleRadar,
+                modifier = Modifier
+                    .weight(1.3f)
+                    .height(42.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isRadarRunning) RadarRed else RadarGreen,
+                    contentColor = Color(0xFF06101B)
+                ),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+            ) {
+                Text(
+                    text = if (isRadarRunning) "停止声学雷达" else "启动声学雷达",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
+                )
+            }
+
+            OutlinedButton(
+                onClick = onRecalibrateBaseline,
+                enabled = isRadarRunning,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(42.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+            ) {
+                Text(
+                    text = if (isCalibrating) "校准中..." else "校准底噪",
+                    fontSize = 12.sp,
+                    color = if (isRadarRunning) RadarAmber else RadarMuted,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        Text("精准整数 Bin 载波（启动或移动手机后保持静止 0.3s 自动校准）", color = RadarMuted, fontSize = 11.sp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf(
+                DopplerDetector.CARRIER_18_0_KHZ to "18.0 kHz",
+                DopplerDetector.CARRIER_18_5_KHZ to "18.5 kHz",
+                DopplerDetector.CARRIER_19_0_KHZ to "19.0 kHz"
+            ).forEach { (freq, label) ->
                 FilterChip(
                     selected = abs(carrierHz - freq) < 10.0,
                     onClick = { onCarrierChange(freq) },

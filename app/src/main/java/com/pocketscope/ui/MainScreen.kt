@@ -741,6 +741,12 @@ fun MainScreen() {
                             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                         }
                     },
+                    onRecalibrateBaseline = {
+                        radarEngine.recalibrateBaseline()
+                        coroutineScope.launch {
+                            snackbarHostState.showSnackbar("正在重新校准环境底噪（请保持静止 0.3 秒）")
+                        }
+                    },
                     onCarrierChange = { newHz ->
                         radarCarrierHz = newHz
                         radarEngine.setCarrierHz(newHz)

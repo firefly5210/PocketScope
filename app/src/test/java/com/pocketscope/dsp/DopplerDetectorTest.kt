@@ -1,6 +1,7 @@
 package com.pocketscope.dsp
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.PI
@@ -16,6 +17,8 @@ class DopplerDetectorTest {
     private fun synthFrame(
         echoShiftHz: Double? = null,
         echoAmplitude: Double = 0.08,
+        staticSpurShiftHz: Double? = null,
+        staticSpurAmp: Double = 0.04,
         noiseAmp: Double = 0.002,
         seed: Int = 7
     ): DoubleArray {
@@ -23,71 +26,122 @@ class DopplerDetectorTest {
         return DoubleArray(n) { i ->
             val t = i / fs
             val carrier = 0.85 * sin(2.0 * PI * carrierHz * t)
+            val spur = if (staticSpurShiftHz != null) {
+                staticSpurAmp * sin(2.0 * PI * (carrierHz + staticSpurShiftHz) * t)
+            } else {
+                0.0
+            }
             val echo = if (echoShiftHz != null) {
                 echoAmplitude * sin(2.0 * PI * (carrierHz + echoShiftHz) * t)
             } else {
                 0.0
             }
             val noise = (rng.nextDouble() - 0.5) * noiseAmp
-            carrier + echo + noise
+            carrier + spur + echo + noise
+        }
+    }
+
+    private fun calibrate(
+        detector: DopplerDetector,
+        staticSpurShiftHz: Double? = null,
+        staticSpurAmp: Double = 0.04
+    ) {
+        for (i in 0 until DopplerDetector.CALIBRATION_FRAME_COUNT) {
+            val frame = synthFrame(
+                echoShiftHz = null,
+                staticSpurShiftHz = staticSpurShiftHz,
+                staticSpurAmp = staticSpurAmp,
+                seed = 100 + i
+            )
+            val res = detector.processFrame(frame, timestampMs = i * 25L)
+            assertTrue(res.isCalibrating)
         }
     }
 
     @Test
-    fun pureCarrierReportsIdleAndZeroShift() {
+    fun baselineSubtractionSuppressesStaticAsymmetricSpur() {
         val detector = DopplerDetector()
-        val frame = synthFrame(echoShiftHz = null)
-        val res = detector.processFrame(frame, timestampMs = 100L)
+        // Simulate a strong asymmetric static speaker-to-mic skirt at +47 Hz (4 bins)
+        calibrate(detector, staticSpurShiftHz = +47.0, staticSpurAmp = 0.05)
 
-        assertEquals(MotionDirection.NONE, res.direction)
-        assertEquals(DopplerGesture.IDLE, res.detectedGesture)
-        assertEquals(0.0, res.shiftHz, 1e-6)
-        assertEquals(DopplerDetector.WATERFALL_HALF_BINS * 2 + 1, res.bandNormalized.size)
-        // Center bin (carrier) should be near 1.0 in normalized waterfall slice
-        assertTrue(res.bandNormalized[DopplerDetector.WATERFALL_HALF_BINS] > 0.9f)
+        // Stationary frames after calibration must produce ZERO false triggers
+        for (i in 0 until 10) {
+            val res = detector.processFrame(
+                synthFrame(staticSpurShiftHz = +47.0, staticSpurAmp = 0.05, seed = 200 + i),
+                timestampMs = 500L + i * 25L
+            )
+            assertFalse(res.isCalibrating)
+            assertEquals(MotionDirection.NONE, res.direction)
+            assertEquals(DopplerGesture.IDLE, res.detectedGesture)
+        }
+
+        // Now add a real hand echo at +70 Hz => immediately detected!
+        val activeRes = detector.processFrame(
+            synthFrame(echoShiftHz = +70.0, echoAmplitude = 0.06, staticSpurShiftHz = +47.0, staticSpurAmp = 0.05),
+            timestampMs = 900L
+        )
+        assertEquals(MotionDirection.APPROACHING, activeRes.direction)
+        assertTrue(activeRes.shiftHz > 40.0)
     }
 
     @Test
-    fun positiveShiftDetectsApproachingAndPushGesture() {
+    fun singleLongPushEmitsExactlyOnceWithoutFalseDoubleTap() {
         val detector = DopplerDetector()
-        val pushFrame = synthFrame(echoShiftHz = +70.0) // ~0.65 m/s approaching
+        calibrate(detector)
 
-        var lastRes = detector.processFrame(pushFrame, timestampMs = 1000L)
-        assertEquals(MotionDirection.APPROACHING, lastRes.direction)
-        assertTrue("Expected positive shiftHz > 40, got ${lastRes.shiftHz}", lastRes.shiftHz > 40.0)
-        assertTrue("Expected positive velocityMps > 0.3", lastRes.velocityMps > 0.3)
+        val pushFrame = synthFrame(echoShiftHz = +65.0)
+        val idleFrame = synthFrame(echoShiftHz = null)
 
-        // Feed 3 consecutive frames => triggers PUSH gesture
-        detector.processFrame(pushFrame, timestampMs = 1025L)
-        lastRes = detector.processFrame(pushFrame, timestampMs = 1050L)
-        assertEquals(DopplerGesture.PUSH, lastRes.detectedGesture)
+        val emitted = mutableListOf<DopplerGesture>()
+        // 16 consecutive push frames (~400 ms long push), then 6 idle frames
+        var t = 1000L
+        for (i in 0 until 16) {
+            val res = detector.processFrame(pushFrame, timestampMs = t)
+            if (res.detectedGesture != DopplerGesture.IDLE) emitted += res.detectedGesture
+            t += 25L
+        }
+        for (i in 0 until 6) {
+            val res = detector.processFrame(idleFrame, timestampMs = t)
+            if (res.detectedGesture != DopplerGesture.IDLE) emitted += res.detectedGesture
+            t += 25L
+        }
+
+        assertEquals(listOf(DopplerGesture.PUSH), emitted)
     }
 
     @Test
-    fun negativeShiftDetectsRecedingAndPullGesture() {
+    fun singleFrameMultipathDropoutDoesNotBreakStroke() {
         val detector = DopplerDetector()
-        val pullFrame = synthFrame(echoShiftHz = -75.0) // ~0.70 m/s receding
+        calibrate(detector)
 
-        detector.processFrame(pullFrame, timestampMs = 2000L)
-        detector.processFrame(pullFrame, timestampMs = 2025L)
-        val res = detector.processFrame(pullFrame, timestampMs = 2050L)
+        val pullFrame = synthFrame(echoShiftHz = -70.0)
+        val idleFrame = synthFrame(echoShiftHz = null)
 
-        assertEquals(MotionDirection.RECEDING, res.direction)
-        assertTrue("Expected negative shiftHz < -40, got ${res.shiftHz}", res.shiftHz < -40.0)
-        assertEquals(DopplerGesture.PULL, res.detectedGesture)
+        val emitted = mutableListOf<DopplerGesture>()
+        var t = 2000L
+        // 1 pull frame, 1 multipath dip frame, then 3 pull frames -> should cleanly emit 1 PULL
+        val sequence = listOf(pullFrame, idleFrame, pullFrame, pullFrame, pullFrame, idleFrame, idleFrame, idleFrame)
+        for (frame in sequence) {
+            val res = detector.processFrame(frame, timestampMs = t)
+            if (res.detectedGesture != DopplerGesture.IDLE) emitted += res.detectedGesture
+            t += 25L
+        }
+
+        assertEquals(listOf(DopplerGesture.PULL), emitted)
     }
 
     @Test
     fun pushFollowedQuicklyByPullTriggersWaveGesture() {
         val detector = DopplerDetector()
+        calibrate(detector)
+
         val pushFrame = synthFrame(echoShiftHz = +65.0)
         val pullFrame = synthFrame(echoShiftHz = -65.0)
 
-        // Short push (2 frames)
         detector.processFrame(pushFrame, timestampMs = 3000L)
         detector.processFrame(pushFrame, timestampMs = 3025L)
-        // Immediately reverses into pull => WAVE
         val waveRes = detector.processFrame(pullFrame, timestampMs = 3050L)
+
         assertEquals(DopplerGesture.WAVE, waveRes.detectedGesture)
     }
 }

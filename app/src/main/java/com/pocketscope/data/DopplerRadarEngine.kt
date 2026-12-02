@@ -36,6 +36,10 @@ class DopplerRadarEngine {
         detector.sensitivity = sensitivity
     }
 
+    fun recalibrateBaseline() {
+        detector.recalibrateBaseline()
+    }
+
     /**
      * Starts simultaneous ultrasonic transmission and echo reception.
      * Caller must hold `Manifest.permission.RECORD_AUDIO`.

@@ -1,6 +1,5 @@
 package com.pocketscope.dsp
 
-import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.max
@@ -40,15 +39,17 @@ data class DopplerFrameResult(
     val direction: MotionDirection,
     val detectedGesture: DopplerGesture,
     val activeGesture: DopplerGesture,
-    val bandNormalized: FloatArray
+    val bandNormalized: FloatArray,
+    val isCalibrating: Boolean = false
 )
 
 /**
  * Pure Kotlin acoustic Doppler shift analyzer & gesture recognizer inspired by SoundWave.
  *
- * Uses a 4096-point Hann-windowed Radix-2 FFT at 48 kHz (11.72 Hz/bin) around an ultrasonic
- * carrier (default 18.5 kHz). Direct speaker-to-mic leakage forms the center peak; a moving
- * hand reflects shifted sidebands (+Δf when approaching, -Δf when receding).
+ * Uses a 4096-point Hann-windowed Radix-2 FFT at 48 kHz (11.71875 Hz/bin) around an exact-bin
+ * ultrasonic carrier (default 18515.625 Hz = bin 1580). Includes per-bin adaptive background
+ * baseline subtraction, temporal EMA smoothing, Schmitt enter/exit hysteresis, and stroke
+ * deduplication for reliable, low-false-trigger gesture recognition.
  */
 class DopplerDetector(
     val sampleRateHz: Double = DEFAULT_SAMPLE_RATE_HZ,
@@ -65,11 +66,15 @@ class DopplerDetector(
 
     var carrierHz: Double = carrierHz
         set(value) {
-            field = value.coerceIn(15_000.0, sampleRateHz * 0.45)
+            val clamped = value.coerceIn(15_000.0, sampleRateHz * 0.45)
+            if (field != clamped) {
+                field = clamped
+                recalibrateBaseline()
+            }
         }
 
     /**
-     * Higher sensitivity lowers the sideband SNR threshold (0.4 .. 2.5, default 1.0).
+     * Higher sensitivity lowers the sideband excess threshold (0.4 .. 2.5, default 1.0).
      */
     var sensitivity: Float = sensitivity
         set(value) {
@@ -82,28 +87,50 @@ class DopplerDetector(
 
     private val binResolutionHz = sampleRateHz / fftSize
     private val halfBandBins = WATERFALL_HALF_BINS
+    private val bandSize = halfBandBins * 2 + 1
+
+    // Adaptive per-bin static background baseline (cancels phone speaker->mic skirt & static room echoes)
+    private val baselineMag = DoubleArray(bandSize)
+    private var calibrationFrames = 0
+    private var smoothedPosEnergy = 0.0
+    private var smoothedNegEnergy = 0.0
+    private var prevFrameDir = MotionDirection.NONE
 
     // Gesture state machine fields
-    private var lastMotionDir = MotionDirection.NONE
-    private var motionStartMs = 0L
-    private var lastPushEndMs = -10_000L
-    private var lastPullEndMs = -10_000L
+    private var currentStrokeDir = MotionDirection.NONE
+    private var strokeStartMs = 0L
+    private var strokeFrames = 0
+    private var dropoutFrames = 0
+    private var strokeAlreadyEmitted = false
+
+    private var lastPushMs = -10_000L
+    private var lastPullMs = -10_000L
     private var lastWaveMs = -10_000L
     private var lastGestureEmitMs = -10_000L
     private var lastActiveGesture = DopplerGesture.IDLE
     private var activeGestureHoldUntilMs = 0L
-    private var consecutiveFrames = 0
+
+    fun recalibrateBaseline() {
+        baselineMag.fill(0.0)
+        calibrationFrames = 0
+        smoothedPosEnergy = 0.0
+        smoothedNegEnergy = 0.0
+        prevFrameDir = MotionDirection.NONE
+        currentStrokeDir = MotionDirection.NONE
+        strokeFrames = 0
+        dropoutFrames = 0
+        strokeAlreadyEmitted = false
+    }
 
     fun reset() {
-        lastMotionDir = MotionDirection.NONE
-        motionStartMs = 0L
-        lastPushEndMs = -10_000L
-        lastPullEndMs = -10_000L
+        recalibrateBaseline()
+        strokeStartMs = 0L
+        lastPushMs = -10_000L
+        lastPullMs = -10_000L
         lastWaveMs = -10_000L
         lastGestureEmitMs = -10_000L
         lastActiveGesture = DopplerGesture.IDLE
         activeGestureHoldUntilMs = 0L
-        consecutiveFrames = 0
     }
 
     /**
@@ -135,69 +162,120 @@ class DopplerDetector(
             }
         }
 
-        // Estimate local noise floor from outer quiet bins (offset 26..34 on both sides)
+        // Extract local spectrum magnitudes around peakBin [-halfBandBins .. +halfBandBins]
+        val localMag = DoubleArray(bandSize)
+        for (i in 0 until bandSize) {
+            val k = (peakBin - halfBandBins + i).coerceIn(1, maxBin)
+            localMag[i] = hypot(real[k], imag[k])
+        }
+
+        // Estimate outer noise floor from quiet outer bins (offset 25..32)
         var noiseSum = 0.0
         var noiseCount = 0
-        for (offset in 26..34) {
-            val leftK = peakBin - offset
-            val rightK = peakBin + offset
-            if (leftK >= 1) {
-                noiseSum += hypot(real[leftK], imag[leftK])
-                noiseCount++
-            }
-            if (rightK <= maxBin) {
-                noiseSum += hypot(real[rightK], imag[rightK])
-                noiseCount++
-            }
+        for (offset in 25..halfBandBins) {
+            noiseSum += localMag[halfBandBins - offset]
+            noiseSum += localMag[halfBandBins + offset]
+            noiseCount += 2
         }
         val noiseFloor = max(if (noiseCount > 0) noiseSum / noiseCount else 1e-6, 1e-6)
 
-        // Threshold combines noise-floor SNR and carrier-relative Hann sidelobe suppression
-        val snrFactor = (4.5 / sensitivity.toDouble()).coerceIn(1.8, 10.0)
-        val relFactor = (0.018 / sensitivity.toDouble()).coerceIn(0.006, 0.05)
-        val binThreshold = max(noiseFloor * snrFactor, peakMag * relFactor)
+        // Build normalized dB waterfall slice centered on peakBin
+        val bandNormalized = FloatArray(bandSize)
+        val refPeak = max(peakMag, noiseFloor * 10.0)
+        val dbFloor = -58.0
+        for (i in 0 until bandSize) {
+            val mag = max(localMag[i], 1e-9)
+            val db = 20.0 * (ln(mag / refPeak) / LN10)
+            bandNormalized[i] = ((db - dbFloor) / (-dbFloor)).coerceIn(0.0, 1.0).toFloat()
+        }
 
-        // Guard +/-2 bins around carrier peak to ignore Hann mainlobe of direct speaker->mic path
-        val guardBins = 3
-        val sidebandMaxOffset = 22 // ~258 Hz (~2.4 m/s max hand speed)
+        // Fast initial calibration phase (~12 frames ≈ 250 ms) to learn static speaker->mic skirt
+        if (calibrationFrames < CALIBRATION_FRAME_COUNT) {
+            val n = calibrationFrames + 1
+            for (i in 0 until bandSize) {
+                baselineMag[i] = baselineMag[i] + (localMag[i] - baselineMag[i]) / n
+            }
+            calibrationFrames = n
+            return DopplerFrameResult(
+                carrierPeakHz = peakBin * binResolutionHz,
+                carrierPeakMag = peakMag,
+                noiseFloorMag = noiseFloor,
+                positiveEnergy = 0.0,
+                negativeEnergy = 0.0,
+                shiftHz = 0.0,
+                velocityMps = 0.0,
+                direction = MotionDirection.NONE,
+                detectedGesture = DopplerGesture.IDLE,
+                activeGesture = DopplerGesture.IDLE,
+                bandNormalized = bandNormalized,
+                isCalibrating = true
+            )
+        }
 
-        var posEnergy = 0.0
-        var negEnergy = 0.0
+        // Per-bin adaptive threshold: cancels asymmetric static skirt while staying sensitive to hand echoes
+        val sens = sensitivity.toDouble()
+        val baselineMult = (2.6 / sens).coerceIn(1.35, 5.5)
+        val snrMult = (3.4 / sens).coerceIn(1.6, 8.0)
+        val minGlobalFloor = noiseFloor * snrMult
+
+        // Exact-bin carrier + baseline subtraction allows a tighter 2-bin guard (~23.4 Hz => ~0.21 m/s!)
+        val guardBins = 2
+        val sidebandMaxOffset = 22
+
+        var rawPosEnergy = 0.0
+        var rawNegEnergy = 0.0
         var weightedShiftSum = 0.0
         var totalExcess = 0.0
 
         for (offset in guardBins..sidebandMaxOffset) {
-            val pK = peakBin + offset
-            if (pK <= maxBin) {
-                val m = hypot(real[pK], imag[pK])
-                if (m > binThreshold) {
-                    val excess = m - binThreshold
-                    posEnergy += excess
-                    weightedShiftSum += excess * (offset * binResolutionHz)
-                    totalExcess += excess
-                }
+            val pIdx = halfBandBins + offset
+            val pThresh = max(baselineMag[pIdx] * baselineMult, minGlobalFloor)
+            val pMag = localMag[pIdx]
+            if (pMag > pThresh) {
+                val excess = pMag - pThresh
+                rawPosEnergy += excess
+                weightedShiftSum += excess * (offset * binResolutionHz)
+                totalExcess += excess
             }
-            val nK = peakBin - offset
-            if (nK >= 1) {
-                val m = hypot(real[nK], imag[nK])
-                if (m > binThreshold) {
-                    val excess = m - binThreshold
-                    negEnergy += excess
-                    weightedShiftSum -= excess * (offset * binResolutionHz)
-                    totalExcess += excess
-                }
+
+            val nIdx = halfBandBins - offset
+            val nThresh = max(baselineMag[nIdx] * baselineMult, minGlobalFloor)
+            val nMag = localMag[nIdx]
+            if (nMag > nThresh) {
+                val excess = nMag - nThresh
+                rawNegEnergy += excess
+                weightedShiftSum -= excess * (offset * binResolutionHz)
+                totalExcess += excess
+            }
+        }
+
+        // Temporal EMA smoothing suppresses 1-frame multipath dips (lambda/2 ≈ 9.2 mm)
+        smoothedPosEnergy = ENERGY_EMA_ALPHA * rawPosEnergy + (1.0 - ENERGY_EMA_ALPHA) * smoothedPosEnergy
+        smoothedNegEnergy = ENERGY_EMA_ALPHA * rawNegEnergy + (1.0 - ENERGY_EMA_ALPHA) * smoothedNegEnergy
+
+        // Schmitt enter/exit hysteresis for instantaneous motion direction
+        val enterMinEnergy = max(minGlobalFloor * 0.9, peakMag * (0.004 / sens))
+        val exitMinEnergy = enterMinEnergy * 0.55
+
+        val posFloor = if (prevFrameDir == MotionDirection.APPROACHING) exitMinEnergy else enterMinEnergy
+        val negFloor = if (prevFrameDir == MotionDirection.RECEDING) exitMinEnergy else enterMinEnergy
+        val ratioReq = if (prevFrameDir == MotionDirection.NONE) 1.55 else 1.25
+
+        val frameDir = when {
+            smoothedPosEnergy > posFloor && smoothedPosEnergy > smoothedNegEnergy * ratioReq -> MotionDirection.APPROACHING
+            smoothedNegEnergy > negFloor && smoothedNegEnergy > smoothedPosEnergy * ratioReq -> MotionDirection.RECEDING
+            else -> MotionDirection.NONE
+        }
+        prevFrameDir = frameDir
+
+        // Slowly adapt static baseline ONLY when scene is idle (no hand moving)
+        if (frameDir == MotionDirection.NONE) {
+            for (i in 0 until bandSize) {
+                baselineMag[i] = (1.0 - IDLE_BASELINE_ALPHA) * baselineMag[i] + IDLE_BASELINE_ALPHA * localMag[i]
             }
         }
 
         val rawShiftHz = if (totalExcess > 0.0) weightedShiftSum / totalExcess else 0.0
-
-        // Determine instantaneous frame motion direction
-        val minDirEnergy = binThreshold * 0.75
-        val frameDir = when {
-            posEnergy > minDirEnergy && posEnergy > negEnergy * 1.45 -> MotionDirection.APPROACHING
-            negEnergy > minDirEnergy && negEnergy > posEnergy * 1.45 -> MotionDirection.RECEDING
-            else -> MotionDirection.NONE
-        }
         val shiftHz = if (frameDir == MotionDirection.NONE) 0.0 else rawShiftHz
         val velocityMps = shiftHz * SPEED_OF_SOUND_MPS / (2.0 * carrierHz)
 
@@ -209,30 +287,19 @@ class DopplerDetector(
             lastActiveGesture = DopplerGesture.IDLE
         }
 
-        // Build normalized dB waterfall slice centered on peakBin [-halfBandBins .. +halfBandBins]
-        val bandSize = halfBandBins * 2 + 1
-        val bandNormalized = FloatArray(bandSize)
-        val refPeak = max(peakMag, noiseFloor * 10.0)
-        val dbFloor = -58.0
-        for (i in 0 until bandSize) {
-            val k = (peakBin - halfBandBins + i).coerceIn(1, maxBin)
-            val mag = max(hypot(real[k], imag[k]), 1e-9)
-            val db = 20.0 * (ln(mag / refPeak) / LN10)
-            bandNormalized[i] = ((db - dbFloor) / (-dbFloor)).coerceIn(0.0, 1.0).toFloat()
-        }
-
         return DopplerFrameResult(
             carrierPeakHz = peakBin * binResolutionHz,
             carrierPeakMag = peakMag,
             noiseFloorMag = noiseFloor,
-            positiveEnergy = posEnergy,
-            negativeEnergy = negEnergy,
+            positiveEnergy = smoothedPosEnergy,
+            negativeEnergy = smoothedNegEnergy,
             shiftHz = shiftHz,
             velocityMps = velocityMps,
             direction = frameDir,
             detectedGesture = emittedGesture,
             activeGesture = lastActiveGesture,
-            bandNormalized = bandNormalized
+            bandNormalized = bandNormalized,
+            isCalibrating = false
         )
     }
 
@@ -240,11 +307,12 @@ class DopplerDetector(
         var emitted = DopplerGesture.IDLE
 
         if (dir != MotionDirection.NONE) {
-            if (dir == lastMotionDir) {
-                consecutiveFrames++
+            dropoutFrames = 0
+            if (dir == currentStrokeDir) {
+                strokeFrames++
             } else {
-                // Transition directly from one direction to the opposite => classic Wave!
-                if (lastMotionDir != MotionDirection.NONE && consecutiveFrames >= MIN_MOTION_FRAMES) {
+                // Direct reversal from one valid stroke into the opposite direction => WAVE!
+                if (currentStrokeDir != MotionDirection.NONE && strokeFrames >= MIN_STROKE_FRAMES) {
                     if (nowMs - lastGestureEmitMs >= WAVE_COOLDOWN_MS) {
                         emitted = if (nowMs - lastWaveMs <= DOUBLE_TAP_WINDOW_MS) {
                             lastWaveMs = -10_000L
@@ -255,99 +323,119 @@ class DopplerDetector(
                         }
                         lastGestureEmitMs = nowMs
                     }
+                    // Mark the new reversed stroke as already part of this wave so it won't re-fire PULL/PUSH
+                    currentStrokeDir = dir
+                    strokeStartMs = nowMs
+                    strokeFrames = 1
+                    strokeAlreadyEmitted = true
+                    return emitted
                 }
-                lastMotionDir = dir
-                motionStartMs = nowMs
-                consecutiveFrames = 1
+
+                currentStrokeDir = dir
+                strokeStartMs = nowMs
+                strokeFrames = 1
+                strokeAlreadyEmitted = false
+            }
+
+            // Emit sustained PUSH / PULL once held cleanly, and mark strokeAlreadyEmitted so end-of-stroke won't duplicate!
+            if (!strokeAlreadyEmitted &&
+                strokeFrames >= SUSTAINED_TRIGGER_FRAMES &&
+                nowMs - lastGestureEmitMs >= GESTURE_COOLDOWN_MS
+            ) {
+                emitted = classifyStroke(dir, nowMs)
+                if (emitted != DopplerGesture.IDLE) {
+                    strokeAlreadyEmitted = true
+                    lastGestureEmitMs = nowMs
+                }
             }
         } else {
-            // Motion just ended: classify the completed stroke
-            if (lastMotionDir != MotionDirection.NONE && consecutiveFrames >= MIN_MOTION_FRAMES) {
-                val strokeDuration = nowMs - motionStartMs
-                if (strokeDuration <= MAX_STROKE_MS) {
-                    when (lastMotionDir) {
-                        MotionDirection.APPROACHING -> {
-                            val pairedWithPull = (nowMs - lastPullEndMs) <= WAVE_PAIR_WINDOW_MS
-                            val doublePush = (nowMs - lastPushEndMs) <= DOUBLE_TAP_WINDOW_MS
-                            lastPushEndMs = nowMs
-                            if (nowMs - lastGestureEmitMs >= GESTURE_COOLDOWN_MS) {
-                                emitted = when {
-                                    pairedWithPull -> {
-                                        lastWaveMs = nowMs
-                                        DopplerGesture.WAVE
-                                    }
-                                    doublePush -> DopplerGesture.DOUBLE_TAP
-                                    else -> DopplerGesture.PUSH
-                                }
-                                lastGestureEmitMs = nowMs
-                            }
-                        }
+            // Allow 1-frame multipath dropout without prematurely ending the stroke
+            if (currentStrokeDir != MotionDirection.NONE && dropoutFrames < MAX_DROPOUT_FRAMES) {
+                dropoutFrames++
+                return DopplerGesture.IDLE
+            }
 
-                        MotionDirection.RECEDING -> {
-                            val pairedWithPush = (nowMs - lastPushEndMs) <= WAVE_PAIR_WINDOW_MS
-                            lastPullEndMs = nowMs
-                            if (nowMs - lastGestureEmitMs >= GESTURE_COOLDOWN_MS) {
-                                emitted = if (pairedWithPush) {
-                                    lastWaveMs = nowMs
-                                    DopplerGesture.WAVE
-                                } else {
-                                    DopplerGesture.PULL
-                                }
-                                lastGestureEmitMs = nowMs
-                            }
-                        }
-
-                        MotionDirection.NONE -> Unit
-                    }
+            // Stroke genuinely ended: emit only if it was long enough AND hasn't already emitted
+            if (currentStrokeDir != MotionDirection.NONE &&
+                !strokeAlreadyEmitted &&
+                strokeFrames >= MIN_STROKE_FRAMES &&
+                (nowMs - strokeStartMs) <= MAX_STROKE_MS &&
+                nowMs - lastGestureEmitMs >= GESTURE_COOLDOWN_MS
+            ) {
+                emitted = classifyStroke(currentStrokeDir, nowMs)
+                if (emitted != DopplerGesture.IDLE) {
+                    lastGestureEmitMs = nowMs
                 }
             }
-            lastMotionDir = MotionDirection.NONE
-            consecutiveFrames = 0
-        }
 
-        // Also emit sustained push/pull immediately once held for 3 consecutive frames
-        if (emitted == DopplerGesture.IDLE &&
-            dir != MotionDirection.NONE &&
-            consecutiveFrames == SUSTAINED_TRIGGER_FRAMES &&
-            nowMs - lastGestureEmitMs >= GESTURE_COOLDOWN_MS
-        ) {
-            emitted = when (dir) {
-                MotionDirection.APPROACHING -> {
-                    if (nowMs - lastPullEndMs <= WAVE_PAIR_WINDOW_MS) DopplerGesture.WAVE
-                    else if (nowMs - lastPushEndMs <= DOUBLE_TAP_WINDOW_MS) DopplerGesture.DOUBLE_TAP
-                    else DopplerGesture.PUSH
-                }
-                MotionDirection.RECEDING -> {
-                    if (nowMs - lastPushEndMs <= WAVE_PAIR_WINDOW_MS) DopplerGesture.WAVE
-                    else DopplerGesture.PULL
-                }
-                MotionDirection.NONE -> DopplerGesture.IDLE
-            }
-            if (emitted != DopplerGesture.IDLE) {
-                lastGestureEmitMs = nowMs
-                if (dir == MotionDirection.APPROACHING) lastPushEndMs = nowMs
-                if (dir == MotionDirection.RECEDING) lastPullEndMs = nowMs
-            }
+            currentStrokeDir = MotionDirection.NONE
+            strokeFrames = 0
+            dropoutFrames = 0
+            strokeAlreadyEmitted = false
         }
 
         return emitted
     }
 
+    private fun classifyStroke(dir: MotionDirection, nowMs: Long): DopplerGesture {
+        return when (dir) {
+            MotionDirection.APPROACHING -> {
+                val pairedWithPull = (nowMs - lastPullMs) <= WAVE_PAIR_WINDOW_MS
+                val doublePush = (nowMs - lastPushMs) in MIN_DOUBLE_TAP_GAP_MS..DOUBLE_TAP_WINDOW_MS
+                lastPushMs = nowMs
+                when {
+                    pairedWithPull -> {
+                        lastWaveMs = nowMs
+                        DopplerGesture.WAVE
+                    }
+                    doublePush -> DopplerGesture.DOUBLE_TAP
+                    else -> DopplerGesture.PUSH
+                }
+            }
+
+            MotionDirection.RECEDING -> {
+                val pairedWithPush = (nowMs - lastPushMs) <= WAVE_PAIR_WINDOW_MS
+                lastPullMs = nowMs
+                if (pairedWithPush) {
+                    lastWaveMs = nowMs
+                    DopplerGesture.WAVE
+                } else {
+                    DopplerGesture.PULL
+                }
+            }
+
+            MotionDirection.NONE -> DopplerGesture.IDLE
+        }
+    }
+
     companion object {
         const val DEFAULT_SAMPLE_RATE_HZ = 48_000.0
         const val DEFAULT_FFT_SIZE = 4096
-        const val DEFAULT_CARRIER_HZ = 18_500.0
+
+        // Exact integer FFT bin frequencies at 48000 / 4096 = 11.71875 Hz/bin (zero Hann off-bin leakage)
+        const val CARRIER_18_0_KHZ = 18_000.0      // bin 1536
+        const val CARRIER_18_5_KHZ = 18_515.625    // bin 1580
+        const val CARRIER_19_0_KHZ = 19_031.25     // bin 1624
+        const val DEFAULT_CARRIER_HZ = CARRIER_18_5_KHZ
+
         const val WATERFALL_HALF_BINS = 32
+        const val CALIBRATION_FRAME_COUNT = 12
+
         private const val SPEED_OF_SOUND_MPS = 343.0
         private val LN10 = ln(10.0)
 
-        private const val MIN_MOTION_FRAMES = 2
+        private const val ENERGY_EMA_ALPHA = 0.65
+        private const val IDLE_BASELINE_ALPHA = 0.025
+
+        private const val MIN_STROKE_FRAMES = 2
         private const val SUSTAINED_TRIGGER_FRAMES = 3
+        private const val MAX_DROPOUT_FRAMES = 1
         private const val MAX_STROKE_MS = 1200L
-        private const val WAVE_PAIR_WINDOW_MS = 500L
-        private const val DOUBLE_TAP_WINDOW_MS = 850L
-        private const val GESTURE_COOLDOWN_MS = 260L
-        private const val WAVE_COOLDOWN_MS = 220L
+        private const val WAVE_PAIR_WINDOW_MS = 520L
+        private const val MIN_DOUBLE_TAP_GAP_MS = 280L
+        private const val DOUBLE_TAP_WINDOW_MS = 950L
+        private const val GESTURE_COOLDOWN_MS = 380L
+        private const val WAVE_COOLDOWN_MS = 300L
         private const val GESTURE_DISPLAY_HOLD_MS = 1200L
     }
 }
