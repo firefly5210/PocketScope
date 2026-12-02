@@ -1,0 +1,30 @@
+# Local Android SDK & machine-specific config
+.android-sdk/
+local.properties
+
+# Gradle
+.gradle/
+.kotlin/
+build/
+**/build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# Local milestone backups
+backups/
+
+# IDE / OS
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Generated outputs
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.log
+captures/
+.cxx/
+.externalNativeBuild/
