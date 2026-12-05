@@ -1,6 +1,10 @@
 package com.pocketscope.ui
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -60,8 +64,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.pocketscope.data.AcousticModemEngine
 import com.pocketscope.data.CsvExporter
 import com.pocketscope.data.SampleRingBuffer
 import com.pocketscope.data.SampleSnapshot
@@ -70,12 +76,16 @@ import com.pocketscope.data.SignalSource
 import com.pocketscope.dsp.CursorMeasurement
 import com.pocketscope.dsp.CursorMode
 import com.pocketscope.dsp.CursorState
+import com.pocketscope.dsp.DecodedPacket
 import com.pocketscope.dsp.EdgeTrigger
 import com.pocketscope.dsp.FilterType
 import com.pocketscope.dsp.FirstOrderLowPassFilter
+import com.pocketscope.dsp.ModemSpeed
+import com.pocketscope.dsp.ModemTelemetry
 import com.pocketscope.dsp.MovingAverageFilter
 import com.pocketscope.dsp.PassthroughFilter
 import com.pocketscope.dsp.Radix2Fft
+import com.pocketscope.dsp.RxState
 import com.pocketscope.dsp.ScopeCursorCalculator
 import com.pocketscope.dsp.SignalFilter
 import com.pocketscope.dsp.SpectrumResult
@@ -117,10 +127,55 @@ fun MainScreen() {
 
     val dataSource = remember { SensorDataSource(context) }
     val wifiManager = remember { WifiTcpManager(context) }
+    val modemEngine = remember { AcousticModemEngine() }
     val ringBuffer = remember { SampleRingBuffer(SCOPE_BUFFER_CAPACITY) }
 
     // User controls
-    var selectedTab by remember { mutableIntStateOf(0) } // 0 = Scope, 1 = FFT, 2 = STM32 Wi-Fi
+    var selectedTab by remember { mutableIntStateOf(0) } // 0 = Scope, 1 = FFT, 2 = STM32 Wi-Fi, 3 = Acoustic Modem
+
+    // Acoustic BFSK Modem state
+    var modemSpeed by remember { mutableStateOf(ModemSpeed.FAST_40BPS) }
+    var modemInputText by remember { mutableStateOf("Hello STM32") }
+    var modemTelemetry by remember { mutableStateOf(ModemTelemetry(rxState = RxState.IDLE)) }
+    var modemIsListening by remember { mutableStateOf(false) }
+    var modemIsTransmitting by remember { mutableStateOf(false) }
+    var modemTxPreview by remember { mutableStateOf(FloatArray(0)) }
+    var modemMessages by remember { mutableStateOf<List<DecodedPacket>>(emptyList()) }
+
+    fun startModemListeningInternal() {
+        modemIsListening = true
+        modemEngine.startListening(
+            speed = modemSpeed,
+            onTelemetry = { telemetry ->
+                coroutineScope.launch(Dispatchers.Main) {
+                    modemTelemetry = telemetry
+                }
+            },
+            onPacketDecoded = { pkt ->
+                coroutineScope.launch(Dispatchers.Main) {
+                    modemMessages = listOf(pkt) + modemMessages.take(49)
+                }
+            },
+            onError = { err ->
+                coroutineScope.launch(Dispatchers.Main) {
+                    modemIsListening = false
+                    snackbarHostState.showSnackbar(err)
+                }
+            }
+        )
+    }
+
+    val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startModemListeningInternal()
+        } else {
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar("需要麦克风权限才能接收声波信号")
+            }
+        }
+    }
     var isRunning by remember { mutableStateOf(true) }
     var selectedSource by remember {
         val defaultSrc = if (dataSource.isSensorAvailable(SignalSource.ACCEL_Z)) {
@@ -223,6 +278,19 @@ fun MainScreen() {
             lifecycleOwner.lifecycle.removeObserver(observer)
             dataSource.stop()
             wifiManager.release()
+            modemEngine.release()
+        }
+    }
+
+    // Safely release AudioRecord/AudioTrack when leaving the Acoustic Modem tab or going to background
+    LaunchedEffect(selectedTab, isLifecycleStarted) {
+        if (!isLifecycleStarted || selectedTab != 3) {
+            if (modemIsListening || modemIsTransmitting) {
+                modemEngine.release()
+                modemIsListening = false
+                modemIsTransmitting = false
+                modemTelemetry = ModemTelemetry(rxState = RxState.IDLE)
+            }
         }
     }
 
@@ -539,7 +607,7 @@ fun MainScreen() {
 
             Spacer(Modifier.height(10.dp))
 
-            // 3. Mode Tabs: Scope vs FFT vs STM32 Wireless
+            // 3. Mode Tabs: Scope vs FFT vs STM32 Wireless vs Acoustic Modem
             TabRow(
                 selectedTabIndex = selectedTab,
                 containerColor = CardBg,
@@ -559,7 +627,7 @@ fun MainScreen() {
                     onClick = { selectedTab = 0 },
                     text = {
                         Text(
-                            "时域示波",
+                            "示波",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1
@@ -571,7 +639,7 @@ fun MainScreen() {
                     onClick = { selectedTab = 1 },
                     text = {
                         Text(
-                            "频域 FFT",
+                            "FFT",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1
@@ -583,10 +651,23 @@ fun MainScreen() {
                     onClick = { selectedTab = 2 },
                     text = {
                         Text(
-                            if (wifiState == WifiConnectionState.CONNECTED) "STM32 ●" else "STM32 无线",
+                            if (wifiState == WifiConnectionState.CONNECTED) "STM32 ●" else "STM32",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = if (wifiState == WifiConnectionState.CONNECTED) AccentGreen else Color.Unspecified,
+                            maxLines = 1
+                        )
+                    }
+                )
+                Tab(
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3 },
+                    text = {
+                        Text(
+                            if (modemIsListening) "声波 ●" else "声波通信",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (modemIsListening) AccentGreen else Color.Unspecified,
                             maxLines = 1
                         )
                     }
@@ -596,7 +677,66 @@ fun MainScreen() {
             Spacer(Modifier.height(10.dp))
 
             // 4. Primary Content per Tab
-            if (selectedTab == 2) {
+            if (selectedTab == 3) {
+                AcousticModemPanel(
+                    telemetry = modemTelemetry,
+                    speed = modemSpeed,
+                    onSpeedChange = { newSpeed ->
+                        modemSpeed = newSpeed
+                        modemEngine.updateSpeed(newSpeed)
+                    },
+                    inputText = modemInputText,
+                    onInputTextChange = { modemInputText = it },
+                    isListening = modemIsListening,
+                    isTransmitting = modemIsTransmitting,
+                    txWaveformPreview = modemTxPreview,
+                    messages = modemMessages,
+                    onToggleListen = {
+                        if (modemIsListening) {
+                            modemEngine.stopListening()
+                            modemIsListening = false
+                            modemTelemetry = ModemTelemetry(rxState = RxState.IDLE)
+                        } else {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.RECORD_AUDIO
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (granted) {
+                                startModemListeningInternal()
+                            } else {
+                                recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        }
+                    },
+                    onTransmit = {
+                        if (modemIsTransmitting) {
+                            modemEngine.stopTransmit()
+                            modemIsTransmitting = false
+                        } else {
+                            modemEngine.transmit(
+                                text = modemInputText,
+                                speed = modemSpeed,
+                                onStateChange = { active ->
+                                    coroutineScope.launch(Dispatchers.Main) {
+                                        modemIsTransmitting = active
+                                    }
+                                },
+                                onPreviewReady = { preview ->
+                                    coroutineScope.launch(Dispatchers.Main) {
+                                        modemTxPreview = preview
+                                    }
+                                },
+                                onError = { err ->
+                                    coroutineScope.launch(Dispatchers.Main) {
+                                        snackbarHostState.showSnackbar(err)
+                                    }
+                                }
+                            )
+                        }
+                    },
+                    onClearMessages = { modemMessages = emptyList() }
+                )
+            } else if (selectedTab == 2) {
                 Stm32ControlPanel(
                     host = wifiHost,
                     onHostChange = { wifiHost = it },
